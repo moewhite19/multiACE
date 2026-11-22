@@ -35,9 +35,12 @@ import re
 # None of these have been measured on a real machine. They were chosen so
 # that, with the shipped ace.cfg defaults (feed_speed/retract_speed 80,
 # load_length 2100, swap_retract_length 900, seat_overshoot_length 20,
-# swap_anti_ooze_retract 10), the modelled cost of an inline swap lands on
+# swap_anti_ooze_retract 10), the modelled cost of an inline swap landed on
 # about 210 s and a background swap on 30 s - the old whole-swap figures
-# of post_process_virtual_toolheads (now 146 / 56 s, measured). The purge
+# of post_process_virtual_toolheads (now 146 / 56 s, measured). Taking the
+# retract and feed out of ace_spool_change (they were billed twice) moved
+# the inline seed to about 172 s, and measured swaps (141-146 s) took the
+# spool change itself to 0, so the inline seed is about 147 s now. The purge
 # is NOT in these seeds: build_estimate bills it on top, so an estimate with
 # the default 80 mm flush reads about 28 s above the old inline figure.
 # Every later change is a deliberate constant edit.
@@ -46,11 +49,18 @@ import re
 # computed from the config, because that is the part we actually know.
 UNMEASURED_S = {
     # Tip forming: heat, wiggle, cool, break off. A whole macro sequence.
+    # With [ace_tipform] mode custom the pull part of it (the moves and
+    # pauses of the table) is computed from the tokens instead, see
+    # SwapCostModel.tip_form_seconds; this value is the stock sequence.
     "tip_form":         55.0,
-    # The ACE's own spool change: unwind the outgoing filament past the hub
-    # and feed the incoming one up to it. Internal to the unit, not visible
-    # as any length/speed pair we control.
-    "ace_spool_change": 62.0,
+    # What the ACE's own spool change costs BEYOND the retract and feed the
+    # model already bills from the config (swap_retract_length /
+    # retract_speed and load_length / feed_speed). It used to be 62 s and
+    # counted those two moves a second time: 62 - (900/80 + 2100/80) = 24.5
+    # at the shipped defaults. Measured whole same-ace swaps (141 s and 146 s
+    # medians on two printers) leave nothing beyond the moves and the other
+    # constants, so it is 0 until a measurement says otherwise.
+    "ace_spool_change": 0.0,
     # Seat/press dwell after the overshoot move (the move itself is computed).
     "seat_press":       6.0,
     # Waiting for the nozzle to recover the setpoint after a cold-ish load.
@@ -74,6 +84,41 @@ UNMEASURED_S = {
 
 SWAP_KINDS = ("same_ace", "cross_ace_inline", "cross_ace_bg", "first_load",
               "head_change")
+
+#: The stock pull choreography (CONTROL_RETRACT_ACTION, normal filament):
+#: (mm, feedrate mm/min). Same list as ace_bg_swap.COLD_PULL_NORMAL.
+STOCK_TIP_PULL = ((57.0, 400.0), (3.0, 1500.0), (-27.0, 2700.0),
+                  (-5.5, 40.0), (-37.5, 1500.0))
+
+
+def tip_pull_seconds(moves, pauses_s=0.0):
+    """Seconds the pull moves of a tip-forming table take: sum of
+    |mm| / (feedrate / 60), plus any pauses. `moves` is a list of
+    (mm, feedrate_mm_per_min); bad entries are skipped. Accel and the
+    temperature waits (waittemp) are not modelled."""
+    total = float(pauses_s or 0.0)
+    for mv in moves or ():
+        try:
+            mm, f = float(mv[0]), float(mv[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if f > 0:
+            total += abs(mm) / (f / 60.0)
+    return total
+
+
+#: The stock pull's duration (about 19 s). tip_form's 55 s is this plus a
+#: fixed frame (heat, cool + fan, scrape, clean, discard) that no table
+#: changes, so a custom table moves the estimate by the difference only.
+STOCK_TIP_PULL_S = tip_pull_seconds(STOCK_TIP_PULL)
+
+# How much of a background swap's LOAD half the engine does on the parked
+# head ([ace_bg_swap] load_enabled): "full" = feed, grip and prime (the
+# arrival only hands over), "transport" = unload + feed to the toolhead
+# sensor, the arrival heats, presses, grips and primes, "none" = unload
+# only, the arrival does the whole load. The same words the stamp's LOAD=
+# takes. A stamp can only lower the configured mode.
+BG_LOAD_MODES = ("full", "transport", "none")
 
 #: Kinds whose cost lands on the print's critical path in full.
 INLINE_KINDS = ("same_ace", "cross_ace_inline")
@@ -471,6 +516,20 @@ class SwapCostModel(object):
         self.swap_purge_length = float(p.get("swap_purge_length", 0) or 0)
         self.bg_prime_extra = float(
             p.get("bg_prime_extra", BG_LOAD_PRIME_EXTRA_MM) or 0)
+        #: [ace_bg_swap] prime_scale (1.0 = off): scales the policy-resolved
+        #: purge before prime_extra is added, for the parked prime only.
+        _scale = p.get("bg_prime_scale")
+        try:
+            self.bg_prime_scale = float(_scale) if _scale else 1.0
+        except (TypeError, ValueError):
+            self.bg_prime_scale = 1.0
+        #: Seconds the pull moves of the [ace_tipform] default table take
+        #: (tip_pull_seconds), or None for the stock sequence.
+        _pull = p.get("tip_form_pull_s")
+        try:
+            self.tip_pull_s = float(_pull) if _pull is not None else None
+        except (TypeError, ValueError):
+            self.tip_pull_s = None
 
         # swap_purge_floor is the one minimum: the post-processor sizes its
         # stamps with it too (40 while it is 0).
@@ -558,6 +617,38 @@ class SwapCostModel(object):
                 + self._p("swap_anti_ooze_retract", ace, slot, 0.0))
         return pull / retract + load_len / feed + (2.0 * seat) / feed
 
+    def bg_load_extra_seconds(self, load_mode, ace=None, slot=None):
+        """What a background swap leaves for the ARRIVAL when the engine
+        loads less than the full filament on the parked head.
+
+        full      nothing (the handover constants already cover it).
+        transport the nozzle still has to heat, the tip is pressed and
+                  gripped through the gears (the seat overshoot, both
+                  ways): heat_settle + seat_press + 2*seat/feed. The
+                  prime is billed as the inline purge.
+        none      on top of that the whole bowden feed to the sensor and
+                  the sensor wait: load_length/feed + sensor_wait.
+        Same unmeasured constants and the same config-derived lengths as
+        every other kind, so a changed speed or length moves it too."""
+        if load_mode not in ("transport", "none"):
+            return 0.0
+        feed = max(1.0, self._p("feed_speed", ace, slot, 80.0))
+        seat = self._p("seat_overshoot_length", ace, slot, 0.0)
+        c = self.constants
+        extra = c["heat_settle"] + c["seat_press"] + (2.0 * seat) / feed
+        if load_mode == "none":
+            extra += (self._p("load_length", ace, slot, 0.0) / feed
+                      + c["sensor_wait"])
+        return extra
+
+    def tip_form_seconds(self):
+        """The tip-forming sequence: the fixed frame plus the pull of the
+        configured table. Without a custom table it is the stock constant."""
+        base = self.constants["tip_form"]
+        if self.tip_pull_s is None:
+            return base
+        return max(0.0, base - STOCK_TIP_PULL_S) + self.tip_pull_s
+
     def _constant_seconds(self, kind):
         c = self.constants
         if kind == "head_change":
@@ -567,8 +658,17 @@ class SwapCostModel(object):
         if kind == "first_load":
             return (c["tool_pickup"] + c["seat_press"] + c["heat_settle"]
                     + c["sensor_wait"] + c["first_load_extra"])
-        return (c["tip_form"] + c["ace_spool_change"] + c["seat_press"]
+        return (self.tip_form_seconds() + c["ace_spool_change"]
+                + c["seat_press"]
                 + c["heat_settle"] + c["tool_pickup"] + c["sensor_wait"])
+
+    def is_calibrated(self, kind):
+        """True when `kind` has enough measured swaps for swap_seconds to
+        return a recorded median."""
+        v = self.calibration.get(kind)
+        return (isinstance(v, dict)
+                and int(v.get("n", 0) or 0) >= self.min_calibration_samples
+                and v.get("median_s") is not None)
 
     def calibrated_kinds(self):
         return sorted(
@@ -602,7 +702,8 @@ class SwapCostModel(object):
         return self._mechanical_seconds(kind, ace, slot) \
             + self._constant_seconds(kind)
 
-    def bg_swap_seconds(self, ace=None, slot=None, window_min=None):
+    def bg_swap_seconds(self, ace=None, slot=None, window_min=None,
+                        load_mode="full"):
         """Critical-path seconds of a background swap given the minutes its
         head sat parked, excluding purge.
 
@@ -613,6 +714,11 @@ class SwapCostModel(object):
         under BG_EARLY_ABORT_S is aborted and the arrival swaps inline. An
         unknown window (no M73 time) counts as a fit, the same way the
         rewrite stamps it. A measured median wins over all of this.
+
+        `load_mode` is how much of the load the engine does in the
+        background (BG_LOAD_MODES): a lighter one leaves the rest on the
+        arrival (bg_load_extra_seconds), which shrinks what the window can
+        hide too. Unknown text counts as "full".
         """
         base = self.swap_seconds("cross_ace_bg", ace, slot)
         measured = self.calibration.get("cross_ace_bg")
@@ -620,6 +726,7 @@ class SwapCostModel(object):
                 and int(measured.get("n", 0) or 0) >= self.min_calibration_samples
                 and measured.get("median_s") is not None):
             return base
+        base += self.bg_load_extra_seconds(load_mode, ace, slot)
         if window_min is None:
             return base
         inline = self.swap_seconds("cross_ace_inline", ace, slot)
@@ -637,7 +744,7 @@ class SwapCostModel(object):
         the real unload+load duration plus a margin.
         """
         seconds = (self._mechanical_seconds("cross_ace_inline", ace, slot)
-                   + self.constants["tip_form"]
+                   + self.tip_form_seconds()
                    + self.constants["ace_spool_change"]
                    + self.constants["sensor_wait"])
         return round((seconds * 1.25) / 60.0, 2)
@@ -670,21 +777,39 @@ class SwapCostModel(object):
         below PURGE_MIN_MM or a lower swap_purge_floor, nor above
         INNER_FLUSH_FILAMENT's own limit."""
         value = float(length_mm or 0.0)
-        if (self.swap_purge_scale == 100 and not self.swap_purge_floor
+        eff_scale = self.purge_scale_effective()
+        if (eff_scale == 100 and not self.swap_purge_floor
                 and not self.swap_purge_cap):
             # Policy at its defaults: the engine leaves the length alone
             # (a fixed swap_purge_length below 40 stays what it is).
             return min(value, PURGE_LENGTH_MAX_MM)
-        scale = min(max(self.swap_purge_scale, PURGE_SCALE_MIN_PCT),
+        scale = min(max(eff_scale, PURGE_SCALE_MIN_PCT),
                     PURGE_SCALE_MAX_PCT)
         value *= scale / 100.0
         if self.swap_purge_floor > 0:
             value = max(value, self.swap_purge_floor)
         if self.swap_purge_cap > 0:
             value = min(value, self.swap_purge_cap)
-        hard = (min(self.swap_purge_floor, PURGE_MIN_MM)
-                if self.swap_purge_floor > 0 else PURGE_MIN_MM)
+        hard_min = PURGE_MIN_MM * self.purge_shrink()
+        hard = (min(self.swap_purge_floor, hard_min)
+                if self.swap_purge_floor > 0 else hard_min)
         return min(max(value, hard), PURGE_LENGTH_MAX_MM)
+
+    def purge_shrink(self):
+        """Engine's purge_shrink: below 100 % the purge control also shrinks
+        the hard minimum and the dock prime's extra."""
+        return min(max(self.purge_scale_effective(), PURGE_SCALE_MIN_PCT),
+                   100) / 100.0
+
+    def purge_custom(self):
+        """Engine's purge_custom: own purge options switch the control off."""
+        return bool(self.swap_purge_length or self.swap_purge_floor
+                    or self.swap_purge_cap
+                    or abs(self.bg_prime_scale - 1.0) > 1e-6
+                    or abs(self.bg_prime_extra - BG_LOAD_PRIME_EXTRA_MM) > 1e-6)
+
+    def purge_scale_effective(self):
+        return 100.0 if self.purge_custom() else self.swap_purge_scale
 
     def clamp_purge_mm(self, requested_mm):
         """Clamp a flush-matrix stamp to the range the post-processor uses."""
@@ -735,6 +860,7 @@ def build_estimate(model, header, timeline, *, materials=None,
     per_tool_purge_mm = {}
     purging_swaps = 0
     added_purge_s = 0.0
+    light_bg = {}          # lighter background load mode -> swaps
 
     for ev in timeline or []:
         kind = ev.get("kind")
@@ -759,10 +885,23 @@ def build_estimate(model, header, timeline, *, materials=None,
         # swap in transport mode or one that was aborted (`purge_inline`).
         bg_parked = kind == "cross_ace_bg" and not ev.get("purge_inline")
         if bg_parked and purge > 0:
-            purge += getattr(model, "bg_prime_extra", BG_LOAD_PRIME_EXTRA_MM)
+            scale = getattr(model, "bg_prime_scale", 1.0)
+            if scale != 1.0:
+                purge = model.apply_purge_policy(purge * scale)
+            shrink = getattr(model, "purge_shrink", None)
+            purge += (getattr(model, "bg_prime_extra", BG_LOAD_PRIME_EXTRA_MM)
+                      * (shrink() if shrink else 1.0))
+        # A recorded swap time is the whole ACE_SWAP_HEAD, and its load ends
+        # in the flush, so a measured median already holds the inline purge.
+        # A background swap's median is the arrival only: its inline purge
+        # (`purge_inline`) is not in it.
+        in_measured = (ev.get("seconds") is None
+                       and kind != "cross_ace_bg"
+                       and model.is_calibrated(
+                           kind if kind in SWAP_KINDS else "cross_ace_inline"))
         added_s += float(seconds or 0.0)
         purge_mm_total += purge
-        if not bg_parked:
+        if not bg_parked and not in_measured:
             added_purge_s += model.purge_seconds(purge)
         if purge > 0:
             purging_swaps += 1
@@ -771,6 +910,8 @@ def build_estimate(model, header, timeline, *, materials=None,
             per_tool_purge_mm[t] = per_tool_purge_mm.get(t, 0.0) + purge
         if kind == "cross_ace_bg":
             counts["bg"] += 1
+            if ev.get("load_mode") in ("transport", "none"):
+                light_bg[ev["load_mode"]] = light_bg.get(ev["load_mode"], 0) + 1
         elif kind == "first_load":
             counts["first_load"] += 1
         elif kind == "head_change":
@@ -803,6 +944,16 @@ def build_estimate(model, header, timeline, *, materials=None,
             "no prime-tower or flush setting found in the header - the "
             "slicer's own purge destination is unknown (informational "
             "only; the MMU-swap purge below is unaffected)")
+    if light_bg.get("transport"):
+        assumptions.append(
+            "%d background swap(s) only stage the filament at the toolhead "
+            "sensor (load_enabled: transport, or a window under the full-"
+            "load minimum): the arrival heats, grips and primes inline"
+            % light_bg["transport"])
+    if light_bg.get("none"):
+        assumptions.append(
+            "%d background swap(s) only unload (load_enabled: false): the "
+            "arrival loads the new filament inline" % light_bg["none"])
     if purging_swaps:
         assumptions.append(
             "%d MMU swap(s) purge through the chute - %.1f g added to "
@@ -832,6 +983,10 @@ def build_estimate(model, header, timeline, *, materials=None,
         tool_total_g = print_g + pg
         totals_mm += print_mm + pmm
         totals_g += tool_total_g
+        # The header lists every filament of the profile; one this print
+        # never uses (no print, no purge) gets no row.
+        if not used_tools and print_mm <= 0 and pmm <= 0:
+            continue
         row = {
             "t": t,
             "print_mm": _round(print_mm), "print_g": _round(print_g, 2),

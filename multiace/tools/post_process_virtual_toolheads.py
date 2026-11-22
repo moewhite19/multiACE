@@ -1083,7 +1083,7 @@ def head_mode_flush_cost(events, assignment, flush_matrix):
     return total
 
 def head_mode_bg_stats(events, assignment, event_times=None, bg_heads=None,
-                       copies=None):
+                       copies=None, bg_units=None):
     """Background-unload balance of a head-mode assignment: for every unload
     the rewrite WOULD stamp (same conditions as rewrite_head_mode_to_file -
     a released ACE head whose next arrival needs a different slot), classify
@@ -1093,7 +1093,10 @@ def head_mode_bg_stats(events, assignment, event_times=None, bg_heads=None,
       unknown  - no M73 time info (stamped; engine abort = safety net)
       disabled - head not bg-enabled (no open dock declared)
     event_times = per-event remaining minutes (parse_toolchanges_with_times),
-    bg_heads = bg-enabled head indices. Returns {'unloads','bg_ok','bg_small',
+    bg_heads = bg-enabled head indices. bg_units = the MMUs a bg op may move
+    (multi topology: the lane-concurrent ones), None = every unit (head
+    mode); an unload whose old or new unit is outside counts as disabled
+    (detail verdict 'unit'). Returns {'unloads','bg_ok','bg_small',
     'bg_unknown','bg_disabled','saved_s','details':[{head,window,verdict}]}."""
     if copies:
         # With colour copies the head printing an event is the per-event
@@ -1148,6 +1151,10 @@ def head_mode_bg_stats(events, assignment, event_times=None, bg_heads=None,
                                      and r_nxt is not None) else None
         if head not in bg_set:
             verdict = 'disabled'
+            stats['bg_disabled'] += 1
+        elif bg_units is not None and not (loaded_now[0] in bg_units
+                                           and nxt[0] in bg_units):
+            verdict = 'unit'
             stats['bg_disabled'] += 1
         elif window is None:
             verdict = 'unknown'
@@ -1399,6 +1406,16 @@ ANTI_OOZE_NO_UNRETRACT = 1.0
 # window then costs at most the inline swap it replaces, so every tool
 # change on a bg head is stamped.
 BG_UNLOAD_MIN_WINDOW_MIN = 0
+# Below this window (minutes, M73 resolution) a stamped swap loads only as
+# far as the toolhead sensor (LOAD=transport): the unload and the bowden
+# feed fit a short stay, the grip and the ~25 s prime do not, and a prime
+# the pick cuts short leaves the arrival to finish it anyway. From here on
+# the full background load. Files without M73 stamp the full load, as
+# before. 0 (the default) turns the downgrade off: ACE_BG_WAIT decides at
+# runtime whether the arrival waits for or aborts a bg swap, so the
+# preflight does not guess from the window. Raise it (e.g. 2) to stamp
+# LOAD=transport on short parked windows.
+BG_FULL_LOAD_MIN_WINDOW_MIN = 0
 
 # Bg-aware loadout scoring (compute_head_mode_optimize) + report estimate
 # (head_mode_bg_stats). Measured stall per swap on a real print: a full
@@ -1430,14 +1447,29 @@ def _model_cost(cost_model, kind, ace=None, slot=None):
                  else BG_SWAP_COST_INLINE_S)
 
 
-def _model_bg_cost(cost_model, ace, slot, window_min):
+def _lower_load_mode(configured, requested):
+    """The lighter of two background load modes ('full' > 'transport' >
+    'none'): a stamp's LOAD= may only lower the configured one."""
+    rank = {'none': 0, 'transport': 1, 'full': 2}
+    return min(configured, requested, key=lambda m: rank.get(m, 2))
+
+
+def _model_bg_cost(cost_model, ace, slot, window_min, load_mode='full'):
     """Seconds a background swap leaves on the critical path given its
     parked window: the handover, plus whatever the window was too short to
-    hide. Falls back to the flat constant without a (new enough) model."""
+    hide, plus what a lighter background load leaves to the arrival. Falls
+    back to the flat constant without a (new enough) model."""
     fn = getattr(cost_model, 'bg_swap_seconds', None)
     if fn is not None:
         try:
-            return float(fn(ace=ace, slot=slot, window_min=window_min))
+            return float(fn(ace=ace, slot=slot, window_min=window_min,
+                            load_mode=load_mode))
+        except TypeError:
+            # a model from before load modes: the full-load cost
+            try:
+                return float(fn(ace=ace, slot=slot, window_min=window_min))
+            except Exception:
+                pass
         except Exception:
             pass
     return _model_cost(cost_model, 'cross_ace_bg', ace, slot)
@@ -1458,7 +1490,8 @@ def _model_purge_mm(cost_model, flush_matrix, from_t, to_t):
 
 def build_swap_timeline(events, assignment, event_times=None, bg_heads=None,
                         cost_model=None, flush_matrix=None,
-                        bg_purge_inline=False, copies=None):
+                        bg_purge_inline=False, copies=None,
+                        bg_load_mode=None):
     """Per-toolchange trace of what the plan costs and why.
 
     One entry per toolchange:
@@ -1476,6 +1509,14 @@ def build_swap_timeline(events, assignment, event_times=None, bg_heads=None,
 
     `bg_purge_inline` marks background swaps whose flush happens inline
     anyway (the background load is disabled, so the arrival loads inline).
+    `bg_load_mode` ('full' | 'transport' | 'none', [ace_bg_swap]
+    load_enabled) says how much of the load the engine does in the
+    background: a lighter mode leaves the heat, grip, prime (and for 'none'
+    the whole feed) to the arrival, so the swap costs more. A window shorter
+    than BG_FULL_LOAD_MIN_WINDOW_MIN is stamped LOAD=transport by the
+    rewrite, and is costed the same way. Each background entry names the
+    mode it was costed with ('load_mode'); without `bg_load_mode` nothing
+    changes (the old numbers).
     Returns [] rather than raising on anything it cannot classify: an
     estimate is never worth failing a preflight over.
     """
@@ -1541,6 +1582,18 @@ def build_swap_timeline(events, assignment, event_times=None, bg_heads=None,
                 note = ('preloaded in the background (%.1f min window)'
                         % window if window is not None else
                         'background swap, window unknown (no M73 time)')
+                if bg_load_mode is not None:
+                    load_mode = bg_load_mode
+                    if (window is not None
+                            and window < BG_FULL_LOAD_MIN_WINDOW_MIN):
+                        # the rewrite stamps LOAD=transport on a short stay
+                        load_mode = _lower_load_mode(load_mode, 'transport')
+                        if load_mode != bg_load_mode:
+                            note += ' - short window: staged at the sensor only'
+                    if load_mode == 'transport':
+                        note += ' - the arrival heats, grips and primes'
+                    elif load_mode == 'none':
+                        note += (' - the arrival loads inline')
             elif prev_key[0] == key[0]:
                 kind = 'same_ace'
                 note = 'same ACE, different slot'
@@ -1549,19 +1602,24 @@ def build_swap_timeline(events, assignment, event_times=None, bg_heads=None,
                 note = ('no window before use - degrades to inline'
                         if head in bg_set else 'inline swap')
 
+        ev_mode = (load_mode if kind == 'cross_ace_bg'
+                   and bg_load_mode is not None else None)
+        purge_inline = bool(kind == 'cross_ace_bg' and (
+            bg_purge_inline if ev_mode is None else ev_mode != 'full'))
         out.append({
             'i': i, 't': t, 'from_t': from_t, 'head': head,
             'ace': e.get('ace'), 'slot': e.get('slot'), 'kind': kind,
             'window_min': (round(window, 2) if window is not None else None),
             'seconds': round(
                 _model_bg_cost(cost_model, e.get('ace'), e.get('slot'),
-                               window)
+                               window, ev_mode or 'full')
                 if kind == 'cross_ace_bg' else
                 _model_cost(cost_model, kind, e.get('ace'), e.get('slot')),
                 1),
             'purge_mm': round(_model_purge_mm(
                 cost_model, flush_matrix, from_t, t), 1),
-            'purge_inline': bool(kind == 'cross_ace_bg' and bg_purge_inline),
+            'purge_inline': purge_inline,
+            'load_mode': ev_mode,
             'note': note})
 
         head_key[head] = key
@@ -1616,13 +1674,29 @@ BG_INITIAL_LOAD = True
 # auto-load block.
 # 6: stamped ACE_BG_WAIT arrival holds before toolchanges.
 # 7: flush_multiplier applied in both directions to the purge stamps.
-PP_FORMAT_VERSION = 7
+# 8: ACE_BG_SWAP LOAD=transport on short parked windows.
+# 9: multi files can carry ACE_BG_SWAP stamps (lane-concurrent units).
+# 10: a cooldown of the printing head is dropped when the next toolchange
+# stays on that head (scan_cooling_standbys).
+# 11: the start tool's prime in the auto-load block carries TEMP=.
+# 12: the same-head cooldown rule runs in the print body only; the start
+# G-code keeps its cooldowns before cleaning, homing and probing.
+# 13: multi: a start G-code pre-extrude ahead of the auto-load block moves
+# behind the loads (it primed a head the block had not loaded yet).
+PP_FORMAT_VERSION = 13
 
 # Written by both rewrites right after the pre-body tool select. A one-colour
 # export has no tool change in the body (Orca writes no change_filament_gcode
 # then), so this is the only place the start tool's ACE slot survives into
 # inject_auto_load_to_file.
 START_TOOL_MARK = '; multiACE start tool: HEAD=%d ACE=%d SLOT=%d\n'
+# Temperature of the start tool's prime in the auto-load block: the head's
+# last heater target before the block, or (when that is only a preheat below
+# BLOCK_PRIME_MIN_TEMP) its first target at or above it after the block; BLOCK_PRIME_DEFAULT_TEMP (stock's own
+# fallback) when the file names none.
+BLOCK_PRIME_MIN_TEMP = 180.0
+BLOCK_PRIME_DEFAULT_TEMP = 220.0
+
 START_TOOL_RE = re.compile(
     r'^;\s*multiACE start tool: HEAD=(\d+) ACE=(\d+) SLOT=(\d+)')
 
@@ -1641,7 +1715,7 @@ def detect_processed(text):
 # target under it on the head that is about to PRINT is never legitimate.
 STANDBY_MIN_EXTRUDE_C = 170
 
-def scan_cooling_standbys(in_path, head_of_tool):
+def scan_cooling_standbys(in_path, head_of_tool, reasons=None):
     """Line numbers of M104/M109 lines that PROVABLY leave the printing head
     below min_extrude_temp - the ones the rewrite has to drop.
 
@@ -1665,8 +1739,24 @@ def scan_cooling_standbys(in_path, head_of_tool):
     Telling those apart needs the forward view, not a per-line test, so this
     replays the file: track the active head and each head's target, and when
     an extruding move runs on a head whose target is below the limit, blame
-    the line that set it. Only lines actually blamed get dropped, so a file
-    without the collision comes out byte-identical.
+    the line that set it.
+
+    A second case is dropped as well: a pre-toolchange cooldown of the
+    PRINTING head when the next toolchange stays on that same physical head
+    (two slicer tools remapped onto one head, i.e. a swap). The head never
+    parks there, so the cooldown only costs a re-heat wait after the swap.
+    A standby for a head that is not printing is never touched by this
+    rule: that head sits in its dock and the cooldown is its ooze guard.
+    The rule runs in the print body only. The start G-code cools the head
+    on purpose before cleaning, Z homing and bed probing and picks the same
+    head again afterwards; those cooldowns stay.
+
+    `reasons`, when given a dict, receives line number -> 'cold' (the head
+    would extrude below the limit) or 'swap' (cooldown before a swap on the
+    same head), so the rewriter can say why it dropped the line.
+
+    Only lines that match one of the two cases get dropped, so a file
+    without them comes out byte-identical.
     """
     danger = set()
     # Per head, the sub-limit setters that have NOT been superseded by a
@@ -1678,8 +1768,24 @@ def scan_cooling_standbys(in_path, head_of_tool):
     active = None
     t_re = re.compile(r'^T(\d{1,2})\s*$')
     m_re = re.compile(r'^M10[49]\b')
+    # First pass: the head of every toolchange, in file order, so the main
+    # pass can ask which head the NEXT toolchange picks.
+    t_heads = []        # (line_no, head)
     with open(in_path, 'r', encoding='utf-8', errors='replace') as fin:
         for no, line in enumerate(fin):
+            mt = t_re.match(line.split(';')[0].strip())
+            if mt:
+                h = head_of_tool(int(mt.group(1)))
+                if h is not None:
+                    t_heads.append((no, h))
+    t_pos = 0
+    body_start = _body_start_re(in_path)
+    in_body = False
+    swap_drops = set()
+    with open(in_path, 'r', encoding='utf-8', errors='replace') as fin:
+        for no, line in enumerate(fin):
+            if not in_body and body_start.match(line.strip()):
+                in_body = True
             code = line.split(';')[0].strip()
             if not code:
                 continue
@@ -1698,6 +1804,23 @@ def scan_cooling_standbys(in_path, head_of_tool):
                 if h is None:
                     continue
                 val = int(ms.group(1))
+                # Cooldown of the printing head although the next
+                # toolchange stays on it: drop it and keep the target the
+                # head had, so the replay below sees what the head will
+                # really hold.
+                if in_body and h == active and val > 0:
+                    prev = target.get(h)
+                    cooling = ('cooldown' in line.lower()
+                               or (prev is not None and val < prev))
+                    if cooling:
+                        while (t_pos < len(t_heads)
+                               and t_heads[t_pos][0] <= no):
+                            t_pos += 1
+                        if (t_pos < len(t_heads)
+                                and t_heads[t_pos][1] == h):
+                            danger.add(no)
+                            swap_drops.add(no)
+                            continue
                 target[h] = val
                 if 0 < val < STANDBY_MIN_EXTRUDE_C:
                     cold_setters.setdefault(h, []).append(no)
@@ -1719,7 +1842,19 @@ def scan_cooling_standbys(in_path, head_of_tool):
                 # S=0 is a shutdown, not a standby - never blamed.
                 if tg is not None and 0 < tg < STANDBY_MIN_EXTRUDE_C:
                     danger.update(cold_setters.get(active, ()))
+    if reasons is not None:
+        for no in danger:
+            reasons[no] = 'swap' if no in swap_drops else 'cold'
     return danger
+
+
+def _dropped_standby_comment(stripped, reason):
+    """Comment line that replaces a dropped M104/M109."""
+    if reason == 'swap':
+        return ('; multiACE dropped: %s  ; cooldown before a swap on the '
+                'same head\n' % stripped.strip())
+    return ('; multiACE dropped: %s  ; would cool the printing head below '
+            '%d C\n' % (stripped.strip(), STANDBY_MIN_EXTRUDE_C))
 
 PURGE_MATRIX_ENABLE = True
 FILAMENT_MM3_PER_MM = 2.405
@@ -1961,7 +2096,8 @@ def _scan_body_tools(in_path):
 
 def rewrite_head_mode_to_file(in_path, out_path, assignment, ace_head=None,
                               progress=None, pickup_cleaning=False,
-                              copies=None, bg_heads=None, bg_stamps=True):
+                              copies=None, bg_heads=None, bg_stamps=True,
+                              bg_units=None):
     """Streaming head-mode rewrite of the ORIGINAL slicer gcode. Each slicer
     T<n> is rewritten per `assignment` (compute_head_mode_layout):
       - 'pin' -> T<pin_head>                       (feeder head, no swap)
@@ -1985,7 +2121,12 @@ def rewrite_head_mode_to_file(in_path, out_path, assignment, ace_head=None,
     simulate_dynamic_swaps over the body sequence, and every lookup below
     (M104/preextrude head, the body T, the bg look-ahead) reads that plan
     by position instead of the static entry. No copies -> the plan is the
-    static assignment at every position, byte-identical output."""
+    static assignment at every position, byte-identical output.
+
+    `bg_units` (multi topology): the MMUs a background swap may move - one
+    unit feeds several heads there, so only lane-concurrent units qualify.
+    A swap whose old or new unit is outside gets no ACE_BG_SWAP stamp.
+    None = every unit (head mode, one MMU per head)."""
     def head_of(n):
         e = assignment.get(n)
         if not e:
@@ -2015,7 +2156,9 @@ def rewrite_head_mode_to_file(in_path, out_path, assignment, ace_head=None,
     body_start = _body_start_re(in_path)
     # Head mode collapses every ACE colour onto ONE head, so it is if
     # anything more exposed to the standby collision than multi.
-    cooling_standbys = scan_cooling_standbys(in_path, head_of)
+    standby_reasons = {}
+    cooling_standbys = scan_cooling_standbys(in_path, head_of,
+                                             standby_reasons)
     cur = {}        # {ace_head: (ace, slot)} currently loaded per ACE head
     cur_tool = {}   # {ace_head: slicer tool} for the per-pair purge stamp
     active = 0
@@ -2097,9 +2240,8 @@ def rewrite_head_mode_to_file(in_path, out_path, assignment, ace_head=None,
 
             if m104_re.match(stripped):
                 if line_no in cooling_standbys:
-                    fout.write('; multiACE dropped: %s  ; would cool the '
-                               'printing head below %d C\n'
-                               % (stripped.strip(), STANDBY_MIN_EXTRUDE_C))
+                    fout.write(_dropped_standby_comment(
+                        stripped, standby_reasons.get(line_no)))
                 else:
                     fout.write(fix_m104(line))
                 last_pr = _emit_progress(progress, seen, total, last_pr)
@@ -2178,9 +2320,8 @@ def rewrite_head_mode_to_file(in_path, out_path, assignment, ace_head=None,
                 # next time (or never used again) -> no stamp.
                 if (in_body and bt_idx < len(body_tools)
                         and body_tools[bt_idx] == n):
-                    # bg_stamps False = the multi topology (one ACE feeds
-                    # several heads, no background swaps): no ACE_BG_SWAP
-                    # lines at all.
+                    # bg_stamps False = no ACE_BG_SWAP lines at all (multi
+                    # topology without lane-concurrent units).
                     if bt_idx > 0 and bg_stamps:
                         rel_tool = body_tools[bt_idx - 1]
                         ae_rel = ace_entry_at(bt_idx - 1)
@@ -2195,7 +2336,18 @@ def rewrite_head_mode_to_file(in_path, out_path, assignment, ace_head=None,
                                     nxt = (e2[1], e2[2])
                                     nxt_j = j
                                     break
-                            if nxt is not None and nxt != loaded_now:
+                            if (nxt is not None and nxt != loaded_now
+                                    and bg_units is not None
+                                    and not (loaded_now[0] in bg_units
+                                             and nxt[0] in bg_units)):
+                                # Multi: a unit that cannot move one lane
+                                # while another feeds stays inline.
+                                fout.write(
+                                    '; multiACE bg-swap HEAD=%d skipped: '
+                                    'MMU %d -> MMU %d not lane-concurrent\n'
+                                    % (ae_rel[0], loaded_now[0] + 1,
+                                       nxt[0] + 1))
+                            elif nxt is not None and nxt != loaded_now:
                                 # M73 window look-ahead: only stamp when the
                                 # released head stays parked long enough (see
                                 # BG_UNLOAD_MIN_WINDOW_MIN; the overlap with
@@ -2238,11 +2390,15 @@ def rewrite_head_mode_to_file(in_path, out_path, assignment, ace_head=None,
                                         body_tools[nxt_j])
                                     fout.write(
                                         'ACE_BG_SWAP HEAD=%d ACE=%d '
-                                        'SLOT=%d ANTI_OOZE=%s%s QUIET=1\n'
+                                        'SLOT=%d ANTI_OOZE=%s%s%s QUIET=1\n'
                                         % (ae_rel[0], nxt[0], nxt[1],
                                            _fmt_anti_ooze(ao),
                                            (' PURGE=%d' % _bgp)
-                                           if _bgp is not None else ''))
+                                           if _bgp is not None else '',
+                                           ' LOAD=transport'
+                                           if (window is not None
+                                               and window < BG_FULL_LOAD_MIN_WINDOW_MIN)
+                                           else ''))
                                     bg_waiting_heads.add(ae_rel[0])
 
                     ae = ace_entry_at(bt_idx)
@@ -3834,7 +3990,9 @@ def rewrite_to_file(in_path, out_path, progress=None, pickup_cleaning=False):
     # Standby lines that provably leave the printing head below
     # min_extrude_temp (see scan_cooling_standbys). Empty for every file
     # without the collision, which then comes out byte-identical.
-    cooling_standbys = scan_cooling_standbys(in_path, lambda n: n % 4)
+    standby_reasons = {}
+    cooling_standbys = scan_cooling_standbys(in_path, lambda n: n % 4,
+                                             standby_reasons)
     # Heads that already got their ONE forced prime (first use), as in the
     # head-mode preextrude scheme: per-swap FORCE primes are REDUNDANT (every
     # real swap already flushes 80mm + wipes via INNER_FLUSH) and HARMFUL -
@@ -3960,9 +4118,8 @@ def rewrite_to_file(in_path, out_path, progress=None, pickup_cleaning=False):
                 if pending_head is not None:
                     flush_pending_unmatched(fout)
                 if _raw_no in cooling_standbys:
-                    fout.write('; multiACE dropped: %s  ; would cool the '
-                               'printing head below %d C\n'
-                               % (stripped.strip(), STANDBY_MIN_EXTRUDE_C))
+                    fout.write(_dropped_standby_comment(
+                        stripped, standby_reasons.get(_raw_no)))
                 else:
                     fout.write(fix_m104(line))
                 last_pr = _emit_progress(progress, seen, total, last_pr)
@@ -4152,6 +4309,12 @@ def inject_auto_load_to_file(in_path, out_path, progress=None, only_heads=None,
         r'^ACE_SWAP_HEAD HEAD=(\d+) ACE=(\d+) SLOT=(\d+)(?:\s+\S+=\S+)*\s*$')
     bare_t_re  = re.compile(r'^T([0-3])\s*$')
     auto_load_re = re.compile(r'^;\s*multiACE auto-load:\s')
+    heat_re    = re.compile(r'^M10[49]\b[^;]*?\bS(\d+(?:\.\d+)?)')
+    heat_t_re  = re.compile(r'^M10[49]\b[^;]*?\bT(\d+)')
+    # First print temperature per head after the anchor (None = no T given).
+    print_temp: dict = {}
+    # Last heater target per head before the anchor.
+    pre_temp: dict = {}
 
     first_huaqi   = None
     first_chg     = None
@@ -4226,6 +4389,10 @@ def inject_auto_load_to_file(in_path, out_path, progress=None, only_heads=None,
     first_seen_head: int | None = None  # first tool used after the anchor
     # Start tool selected before the anchor (START_TOOL_MARK), LAST per head.
     start_sel: dict[int, tuple[int, int]] = {}
+    # Pre-extrude lines ahead of the anchor: {line_no: head}. In multi mode
+    # they would prime a head the block below has not loaded yet.
+    pre_preextr: dict[int, int] = {}
+    pre_idx_re = re.compile(r'^SM_PRINT_PREEXTRUDE_FILAMENT\b.*?\bINDEX=(\d+)')
 
     if anchor_line_no is not None:
         # Pre-anchor start-selection scan (head mode): a MODIFIED start
@@ -4252,6 +4419,12 @@ def inject_auto_load_to_file(in_path, out_path, progress=None, only_heads=None,
                     break
                 if line_no in in_block_set:
                     continue
+                m_h = heat_re.match(line.strip())
+                if m_h:
+                    # LAST target before the block = what the head is at.
+                    m_ht = heat_t_re.match(line.strip())
+                    pre_temp[int(m_ht.group(1)) if m_ht else None] = (
+                        float(m_h.group(1)))
                 m_s = swap_re.match(line.strip())
                 if m_s:
                     initial[int(m_s.group(1))] = (int(m_s.group(2)),
@@ -4260,6 +4433,9 @@ def inject_auto_load_to_file(in_path, out_path, progress=None, only_heads=None,
                 if m_st:
                     start_sel[int(m_st.group(1))] = (int(m_st.group(2)),
                                                      int(m_st.group(3)))
+                m_px = pre_idx_re.match(line.strip())
+                if m_px:
+                    pre_preextr[line_no] = int(m_px.group(1)) % 4
         with open(in_path, 'r', encoding='utf-8', errors='replace') as fin:
             for line_no, line in enumerate(fin):
                 if line_no < anchor_line_no:
@@ -4267,6 +4443,13 @@ def inject_auto_load_to_file(in_path, out_path, progress=None, only_heads=None,
                 if line_no in in_block_set:
                     continue
                 stripped = line.strip()
+
+                m_h = heat_re.match(stripped)
+                if m_h and float(m_h.group(1)) >= BLOCK_PRIME_MIN_TEMP:
+                    m_ht = heat_t_re.match(stripped)
+                    print_temp.setdefault(
+                        int(m_ht.group(1)) if m_ht else None,
+                        float(m_h.group(1)))
 
                 if pending_t_head is not None:
                     # Skip blank/comment lines AND the head-mode background-swap
@@ -4349,6 +4532,15 @@ def inject_auto_load_to_file(in_path, out_path, progress=None, only_heads=None,
     # the multi behaviour (all used heads).
     if only_heads is not None:
         initial = {h: v for h, v in initial.items() if h in only_heads}
+    # Multi mode: a start G-code pre-extrude ahead of the block primes a
+    # head the block has not loaded yet; on an empty head the stock runout
+    # check stops the print before the block runs. Move it behind the loads,
+    # like head mode does with its start-tool prime. Head mode already drops
+    # these lines in its rewrite, so only multi is touched.
+    moved_preextr: dict[int, int] = {}
+    if only_heads is None:
+        moved_preextr = {ln: h for ln, h in pre_preextr.items()
+                         if h in initial and ln not in in_block_set}
 
     inject_block: list[str] = []
     if initial:
@@ -4408,10 +4600,28 @@ def inject_auto_load_to_file(in_path, out_path, progress=None, only_heads=None,
         # block markers so a re-process strips + re-adds it (idempotent).
         # only_heads gate keeps multi byte-identical (multi keeps the slicer's
         # own start-gcode preextrude line instead).
+        def _block_prime_temp(h):
+            t = pre_temp.get(h, pre_temp.get(None))
+            if t is None or t < BLOCK_PRIME_MIN_TEMP:
+                t = print_temp.get(h, print_temp.get(None,
+                                                     BLOCK_PRIME_DEFAULT_TEMP))
+            return int(round(t))
+        for h in sorted(set(moved_preextr.values())):
+            inject_block.append('SM_PRINT_PREEXTRUDE_FILAMENT INDEX=%d '
+                                'FORCE=1 TEMP=%d\n' % (h, _block_prime_temp(h)))
         if (only_heads is not None and first_seen_head is not None
                 and first_seen_head in initial):
+            # TEMP= makes stock heat before it extrudes. Without it stock
+            # primes at the current target, and a start gcode that only
+            # preheated the head sits right at min_extrude_temp there.
+            prime_temp = pre_temp.get(first_seen_head, pre_temp.get(None))
+            if prime_temp is None or prime_temp < BLOCK_PRIME_MIN_TEMP:
+                prime_temp = print_temp.get(
+                    first_seen_head,
+                    print_temp.get(None, BLOCK_PRIME_DEFAULT_TEMP))
             inject_block.append('SM_PRINT_PREEXTRUDE_FILAMENT INDEX=%d '
-                                'FORCE=1\n' % first_seen_head)
+                                'FORCE=1 TEMP=%d\n'
+                                % (first_seen_head, int(round(prime_temp))))
         inject_block.append('; multiACE auto-load: end\n')
 
     seen = 0
@@ -4422,6 +4632,11 @@ def inject_auto_load_to_file(in_path, out_path, progress=None, only_heads=None,
         for line_no, line in enumerate(fin):
             seen += len(line.encode('utf-8', errors='ignore'))
             if line_no in in_block_set:
+                last_pr = _emit_progress(progress, seen, total, last_pr)
+                continue
+            if line_no in moved_preextr and injected is False:
+                fout.write('; multiACE moved into the auto-load block: %s\n'
+                           % line.strip())
                 last_pr = _emit_progress(progress, seen, total, last_pr)
                 continue
             if (not injected and anchor_line_no is not None
