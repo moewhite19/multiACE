@@ -34,7 +34,7 @@ from .ace_spool import (SpoolMixin, SPOOLLINK_RESOLVE_METHOD,
                         SPOOLLINK_STARTUP_CHECK_DELAY)
 from .ace_resistance import ResistanceMixin, RESISTANCE_STRIKE_CLEAR_READS
 
-MULTIACE_VERSION = "1.90.1"
+MULTIACE_VERSION = "1.94"
 # Virtual slicer tools: T4..T31 (stock LOGICAL_EXTRUDER_NUM is 32). T0-T3
 # are the heads as loaded; tool n >= 4 = ACE (n-4)//4, slot (n-4)%4 (the
 # same numbering BMCU-Klipper uses on the U1).
@@ -76,6 +76,10 @@ BG_PICK_NOTICE_WAIT_GRIP = 20.0
 # After a restart with a STAGED head, how long to wait for its unit to
 # connect before the stop of a possibly still running feed is given up.
 BG_STAGED_STOP_WINDOW = 180.0
+# Longest wait for a unit's old reader/writer thread when its port is
+# closed. This wait runs on the reactor: the threads are told to stop and
+# woken first and end by themselves, so it only has to cover the usual case.
+THREAD_JOIN_TIMEOUT = 0.05
 
 # Engine API contract version (see docs/ENGINE_API.md). Distinct from
 # MULTIACE_VERSION (the product version): this only bumps on a breaking
@@ -83,8 +87,8 @@ BG_STAGED_STOP_WINDOW = 180.0
 # external host can detect engine capability. Additive changes do not bump it.
 ACE_API_VERSION = 1
 
-MULTIACE_BUILD_TAG = "ced04976"
-MULTIACE_BUNDLE_SHA1 = "8816725"
+MULTIACE_BUILD_TAG = "c7a7a4c8"
+MULTIACE_BUNDLE_SHA1 = "594db60"
 # The klipper modules OUTSIDE the bundle sha (ace.py and its helpers), the
 # fixed order the banner's core= value hashes them in. Computed on disk at
 # startup, never stamped: `core=` is the deploy proof the bundle sha does
@@ -2932,6 +2936,13 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
 
     # -- D11 Devices: assignment by hand --------------------------------
 
+    def _unit_device_present(self, idx):
+        # The canonical index survives unplugging until restart. Once the
+        # serial connection drops, check whether its device path still exists.
+        return (self._unit_is_real(idx)
+                and (self._connected_per_ace.get(idx, False)
+                     or os.path.exists(self._ace_devices[idx])))
+
     def _unit_devices_status(self):
         """get_status.devices: every place of the table and every detected
         unit without a place (D11 Devices list). str keys, plain values."""
@@ -2944,20 +2955,21 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
                             'path': '', 'present': False, 'connected': False,
                             'removed': False})
                 continue
-            present = (i < len(self._ace_devices)
-                       and self._unit_is_real(i)
-                       and self._unit_key(i) == key)
+            live = next((idx for idx in range(len(self._ace_devices))
+                         if self._unit_device_present(idx) and self._unit_key(idx) == key),
+                        None)
+            present = live is not None
             kind = (ent or {}).get('kind') or ''
             if present:
-                kind = self._unit_kind_of_path(self._ace_devices[i]) or kind
+                kind = self._unit_kind_of_path(self._ace_devices[live]) or kind
             out.append({
                 'place': i, 'key': key, 'name': (ent or {}).get('name') or '',
                 'kind': kind,
-                'path': (os.path.basename(self._ace_devices[i])
+                'path': (os.path.basename(self._ace_devices[live])
                          if present else ''),
                 'present': bool(present),
                 'connected': bool(present
-                                  and self._connected_per_ace.get(i, False)),
+                                  and self._connected_per_ace.get(live, False)),
                 'removed': key in self._unit_excluded,
             })
         for key, info in sorted(self._unit_unassigned.items()):
@@ -2974,7 +2986,7 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
             # Removed in this session: still on its index until the
             # restart, so report it as present and connected.
             live = next((i for i in range(len(self._ace_devices))
-                         if self._unit_is_real(i) and self._unit_key(i) == key),
+                         if self._unit_device_present(i) and self._unit_key(i) == key),
                         None)
             out.append({
                 'place': None, 'key': key, 'name': '',
@@ -3089,7 +3101,7 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
         key = (gcmd.get('KEY', '') or '').strip()
         if not key or self._unit_places is None:
             raise self._ace_error(gcmd, '[multiACE] KEY= required', 200)
-        present = any(self._unit_is_real(i) and self._unit_key(i) == key
+        present = any(self._unit_device_present(i) and self._unit_key(i) == key
                       for i in range(len(self._ace_devices)))
         if present or key in self._unit_unassigned:
             raise self._ace_error(gcmd, self._t('msg.unit_forget_connected',
@@ -7861,14 +7873,15 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
                     old_ser.close()
             except Exception:
                 pass
+        self._wake_writer(idx)
         for thread_dict in (self._reader_threads, self._writer_threads):
             old_t = thread_dict.pop(idx, None)
             if old_t is not None:
                 try:
-                    old_t.join(timeout=0.5)
+                    old_t.join(timeout=THREAD_JOIN_TIMEOUT)
                 except Exception:
                     pass
-        self._writer_queues.pop(idx, None)
+        self._drop_writer_queue(idx)
         self._cb_locks.pop(idx, None)
         self._drop_device_tag_reads(idx)
         self._held_units.pop(idx, None)
@@ -8211,14 +8224,15 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
                     ser.close()
             except Exception:
                 pass
+        self._wake_writer(idx)
         for thread_dict in (self._reader_threads, self._writer_threads):
             t = thread_dict.pop(idx, None)
             if t is not None:
                 try:
-                    t.join(timeout=0.5)
+                    t.join(timeout=THREAD_JOIN_TIMEOUT)
                 except Exception:
                     pass
-        self._writer_queues.pop(idx, None)
+        self._drop_writer_queue(idx)
         self._cb_locks.pop(idx, None)
         self._drop_device_tag_reads(idx)
         self._held_units.pop(idx, None)
@@ -8299,6 +8313,34 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
                             'MMU %d: %s' % (idx, str(re)))
                         self._handle_per_ace_failure(idx, 'v1 reader comms lost')
         return _reader
+
+    def _wake_writer(self, idx):
+        """Wake a unit's writer thread so it sees its stop flag at once.
+        It waits on its queue for up to 0.5 s; joining it without the wake
+        held the reactor for that long, and a reconnect during a tool change
+        then ended in an MCU 'Timer too close' shutdown.
+        """
+        q = self._writer_queues.get(idx)
+        t = self._writer_threads.get(idx)
+        if q is None or t is None or not t.is_alive():
+            return
+        try:
+            q.put_nowait(None)
+        except Exception:
+            pass
+
+    def _drop_writer_queue(self, idx):
+        """Forget a unit's writer queue; a wake its thread never took (it
+        had already ended) is taken out, the requests stay as they were."""
+        q = self._writer_queues.pop(idx, None)
+        if q is None:
+            return
+        try:
+            with q.mutex:
+                while None in q.queue:
+                    q.queue.remove(None)
+        except Exception:
+            pass
 
     def _make_v2_writer_thread_for(self, idx, ser, protocol):
 
@@ -11991,7 +12033,15 @@ class MultiAce(DisplayMixin, SpoolMixin, SwapMixin, SettingsMixin,
 
         def callback(self, response):
             if response.get('code', 0) != 0:
-                self.log_error(self._t('msg.ace_error_generic', error=response.get('msg')))
+                if str(response.get('msg', '')).lower() == 'busy':
+                    # The unit refuses a start while its last cycle cools
+                    # down. Not a failure: say so and let the user retry.
+                    self.log_warn(self._t('msg.dryer_start_busy',
+                                          ace=self._disp(dry_idx)))
+                    logging.info('[multiACE] manual dryer start on MMU %d '
+                                 'refused as busy' % self._raw(dry_idx))
+                else:
+                    self.log_error(self._t('msg.ace_error_generic', error=response.get('msg')))
                 return
 
             self._schedule_dry_exhaust_open(dry_idx, 'manual drying')
